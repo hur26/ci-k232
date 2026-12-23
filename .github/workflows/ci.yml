@@ -165,6 +165,24 @@ jobs:
           distribution: temurin
           java-version: '17.0.15+6'
 
+      - name: Prepare media tests and Maven Central
+        if: steps.plan.outputs.server
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg >/dev/null
+          fi
+          ffmpeg -version >/dev/null
+          ffprobe -version >/dev/null
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" <<'XML'
+          <settings><mirrors><mirror>
+            <id>ci-central</id><mirrorOf>*</mirrorOf>
+            <url>https://repo.maven.apache.org/maven2/</url>
+          </mirror></mirrors></settings>
+          XML
+
       - name: Install Android SDK
         if: steps.plan.outputs.android
         uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
@@ -186,7 +204,7 @@ jobs:
       - name: Run planned verification
         run: |
           set -euo pipefail
-          python scripts/verify.py --execute-plan >/dev/null 2>&1 || {
+          python scripts/verify.py --execute-plan > "$RUNNER_TEMP/verification.log" 2>&1 || {
             python - <<'PY'
           import json, pathlib
           path = pathlib.Path("ci-output/verification-summary.json")
@@ -194,6 +212,10 @@ jobs:
               for row in json.loads(path.read_text())["results"]:
                   if row["status"] == "failed" and row["suite"] in {"governance","parity","web","electron","server","android","miniapp"}:
                       print(row["suite"], "exit", int(row["exitCode"]))
+          import os, re
+          log = pathlib.Path(os.environ["RUNNER_TEMP"], "verification.log").read_text(errors="replace")
+          for message in re.findall(r"^Failure category: ([a-z-]{1,32})$", log, re.MULTILINE):
+              print("Failure category:", message)
           PY
             exit 1
           }
