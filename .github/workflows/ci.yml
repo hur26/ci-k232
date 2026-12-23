@@ -167,14 +167,27 @@ jobs:
 
       - name: Prepare media tests and Maven Central
         if: steps.plan.outputs.server
+        timeout-minutes: 4
         run: |
           set -euo pipefail
-          if ! command -v ffmpeg || ! command -v ffprobe; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends ffmpeg >/dev/null
-          fi
-          ffmpeg -version >/dev/null
-          ffprobe -version >/dev/null
+          media="$RUNNER_TEMP/media"
+          mkdir -p "$media"
+          for tool in ffmpeg ffprobe; do
+            curl -fsSL --retry 2 --max-time 50 -o "$media/$tool.gz" \
+              "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/$tool-linux-x64.gz"
+          done
+          (
+            cd "$media"
+            sha256sum --check <<'CHECKSUMS'
+          bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa  ffmpeg.gz
+          25d9b6ccb05e3d9de9e04e31e2506d8dd7f9f0418981965ac6df12e8d3afd067  ffprobe.gz
+          CHECKSUMS
+            gzip -d ffmpeg.gz ffprobe.gz
+            chmod 755 ffmpeg ffprobe
+            ./ffmpeg -version >/dev/null
+            ./ffprobe -version >/dev/null
+          )
+          echo "$media" >> "$GITHUB_PATH"
           mkdir -p "$HOME/.m2"
           cat > "$HOME/.m2/settings.xml" <<'XML'
           <settings><mirrors><mirror>
