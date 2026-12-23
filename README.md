@@ -22,7 +22,7 @@
 | `DEPLOY_KNOWN_HOSTS` | 生产服务器 SSH 主机指纹 |
 | `DEPLOY_PATH` | 服务器上的双屿工作区路径 |
 
-生产发布使用 GitHub Environment `production`。读取私有仓库的凭据不放入普通 Pull Request 可访问的环境中，生产 SSH 凭据只绑定到受保护环境。
+生产发布使用 GitHub Environment `production`。普通检查作业只使用读取私有仓库和回写检查状态所需的最小凭据，不接触生产 SSH 凭据。生产 SSH 凭据只绑定到受保护的 `production` Environment。
 
 ## 工作流
 
