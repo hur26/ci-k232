@@ -136,34 +136,6 @@ jobs:
           if [[ -n "$BASE" ]]; then git -C source cat-file -e "$BASE^{commit}"; fi
           if [[ -n "${SSH_AGENT_PID:-}" ]]; then kill "$SSH_AGENT_PID" >/dev/null 2>&1 || true; fi
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install dependencies
-        working-directory: source
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci
-          npm ci --prefix shuangyu-ui
-          npm ci --prefix shuangyu-electron
-
       - name: Resolve Linux validation plan
         id: plan
         working-directory: source
@@ -187,6 +159,37 @@ jobs:
           [[ -n "$BASE" ]] && args+=(--base "$BASE")
           python scripts/verify.py "${args[@]}"
           echo "suites=$(jq -r '.suites | join(\",\")' ci-output/ci-plan.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Android SDK
+        if: contains(steps.plan.outputs.suites, 'android')
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0
+
+      - name: Install dependencies
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm ci --prefix shuangyu-ui
+          npm ci --prefix shuangyu-electron
 
       - name: Run Linux verification
         working-directory: source
@@ -277,6 +280,7 @@ jobs:
           if ($LASTEXITCODE -eq 0 -and $credentialConfig) { throw 'checkout credentials were persisted' }
           if ($env:BASE) { git -C source cat-file -e "$env:BASE^{commit}" }
           git config --global --unset-all core.sshCommand 2>$null
+          if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0 }
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
