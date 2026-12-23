@@ -12,11 +12,15 @@ on:
         description: Exact source commit SHA that passed CI
         required: true
         type: string
-      shell_ref:
-        description: Public shell branch or tag used by CI
+      source_branch:
+        description: Private branch whose current tip must match source_sha
         required: true
         type: string
-        default: main
+        default: master
+      ci_run_id:
+        description: Exact successful CI run containing the build artifact
+        required: true
+        type: string
       environment:
         description: Deployment environment
         required: true
@@ -43,328 +47,253 @@ on:
         type: string
         default: manual
 
-permissions: {}
+run-name: CD ${{ inputs.environment }} / ${{ inputs.source_sha }} / ${{ inputs.ci_run_id }} / dry_run=${{ inputs.dry_run }}
+
+permissions:
+  actions: read
+  contents: read
 
 concurrency:
-  group: deploy-${{ inputs.source_sha }}-${{ inputs.environment }}
+  group: deploy-${{ inputs.environment }}
   cancel-in-progress: false
+
+env:
+  SOURCE_SHA: ${{ inputs.source_sha }}
+  SOURCE_BRANCH: ${{ inputs.source_branch }}
+  REQUEST_ID: ${{ inputs.request_id }}
+  CI_RUN: ${{ inputs.ci_run_id }}
+  TARGET: ${{ inputs.environment }}
+  COMPONENTS: ${{ inputs.components }}
+  DRY_RUN: ${{ inputs.dry_run }}
+  RELEASE_TAG: ${{ inputs.release_tag }}
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
+    runs-on: ubuntu-24.04
     outputs:
-      run_id: ${{ steps.ci.outputs.run_id }}
-      source_repository: ${{ steps.context.outputs.source_repository }}
-      source_sha: ${{ steps.context.outputs.source_sha }}
-      request_id: ${{ steps.context.outputs.request_id }}
-      environment: ${{ steps.context.outputs.environment }}
-      components: ${{ steps.context.outputs.components }}
-      dry_run: ${{ steps.context.outputs.dry_run }}
-      release_tag: ${{ steps.context.outputs.release_tag }}
+      digest: ${{ steps.check.outputs.digest }}
+      platform: ${{ steps.check.outputs.platform }}
     steps:
-      - name: Validate deployment input
-        id: context
+      - name: Require successful CI on the same shell revision and source SHA
         shell: bash
         env:
-          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          SHELL_REF: ${{ inputs.shell_ref }}
-          ENVIRONMENT: ${{ inputs.environment }}
-          REQUEST_ID: ${{ inputs.request_id }}
-          COMPONENTS: ${{ inputs.components }}
-          DRY_RUN: ${{ inputs.dry_run }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPO: ${{ inputs.source_repository }}
         run: |
           set -euo pipefail
-          [[ "$SOURCE_REPOSITORY" == "hur26/ShuangYu-" ]] || { echo 'Unexpected source repository'; exit 1; }
-          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo 'source_sha must be a full 40-character SHA'; exit 1; }
-          [[ "$SHELL_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo 'Invalid shell_ref'; exit 1; }
-          [[ "$ENVIRONMENT" =~ ^(staging|production)$ ]] || { echo 'Invalid environment'; exit 1; }
-          [[ "$REQUEST_ID" =~ ^[0-9a-fA-F-]{16,64}$ ]] || { echo 'Invalid request_id'; exit 1; }
-          [[ "$COMPONENTS" =~ ^(server|web|android)(,(server|web|android))*$ ]] || { echo 'Only server, web and android have deployment adapters'; exit 1; }
-          [[ "$RELEASE_TAG" != *$'\n'* && "$RELEASE_TAG" != *$'\r'* ]] || { echo 'release_tag contains a line break'; exit 1; }
-          if [[ "$ENVIRONMENT" == "staging" && ",$COMPONENTS," == *",android,"* ]]; then
-            echo 'Android deployment requires the production signing environment'
-            exit 1
+          [[ "$GITHUB_REF" == refs/heads/main && "$SOURCE_REPO" == hur26/ShuangYu- ]]
+          [[ "$CI_RUN" =~ ^[0-9]+$ && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$REQUEST_ID" =~ ^[a-f0-9-]{16,64}$ && "$RELEASE_TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$ ]]
+          [[ "$TARGET" =~ ^(staging|production)$ && "$DRY_RUN" =~ ^(true|false)$ ]]
+          [[ "$COMPONENTS" =~ ^(server|web|android)(,(server|web|android))*$ ]]
+          if [[ "$TARGET" == production ]]; then
+            [[ "$SOURCE_BRANCH" == master ]]
+            gh api "repos/$GITHUB_REPOSITORY/environments/production" | jq -e '
+              .can_admins_bypass == false and any(.protection_rules[]; .type == "required_reviewers" and (.reviewers|length)>0)' >/dev/null
+          else
+            [[ "$SOURCE_BRANCH" =~ ^(master|(feature|fix|hotfix|chore|release)[_/][A-Za-z0-9._/-]+)$ ]]
+            [[ ",$COMPONENTS," != *,android,* ]]
           fi
-          {
-            echo "source_repository=$SOURCE_REPOSITORY"
-            echo "source_sha=$SOURCE_SHA"
-            echo "environment=$ENVIRONMENT"
-            echo "request_id=$REQUEST_ID"
-            echo "components=$COMPONENTS"
-            echo "dry_run=$DRY_RUN"
-            echo "release_tag=$RELEASE_TAG"
-          } >> "$GITHUB_OUTPUT"
+          git check-ref-format "refs/heads/$SOURCE_BRANCH"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" | jq -e \
+            --arg sha "$SOURCE_SHA" --arg shell "$GITHUB_SHA" --arg request "$REQUEST_ID" --arg run "$CI_RUN" '
+              (.id|tostring) == $run and .path == ".github/workflows/ci.yml" and
+              .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success" and
+              .head_branch == "main" and .head_sha == $shell and
+              (.display_title | startswith("CI " + $sha + " / ") and endswith(" / " + $request))' >/dev/null ||
+            { echo 'No matching successful CI run'; exit 1; }
 
-      - name: Find successful CI run for the same source SHA
-        id: ci
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          REQUEST_ID: ${{ inputs.request_id }}
-          SHELL_REF: ${{ inputs.shell_ref }}
-        run: |
-          set -euo pipefail
-          shell_sha="$(gh api "repos/hur26/ci-k232/commits/$SHELL_REF" --jq '.sha')"
-          runs="$(gh api 'repos/hur26/ci-k232/actions/runs?event=workflow_dispatch&per_page=100')"
-          run="$(jq -c --arg sha "$SOURCE_SHA" --arg request "$REQUEST_ID" '[.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .event == "workflow_dispatch" and .conclusion == "success") | select((.display_title | contains($sha)) and (.display_title | contains($request)))] | sort_by(.created_at) | last' <<< "$runs")"
-          [[ "$run" != "null" ]] || { echo 'No successful ci.yml run was found for this source SHA and request ID'; exit 1; }
-          run_id="$(jq -r '.id' <<< "$run")"
-          run_head_sha="$(jq -r '.head_sha' <<< "$run")"
-          [[ "$run_head_sha" == "$shell_sha" ]] || { echo 'The CI run used a different public shell revision'; exit 1; }
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
-
-      - name: Download and inspect the unified CI report and build artifact
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.ci.outputs.run_id }}
-          REQUEST_ID: ${{ inputs.request_id }}
-          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          ENVIRONMENT: ${{ inputs.environment }}
-          COMPONENTS: ${{ inputs.components }}
-          SHELL_REF: ${{ inputs.shell_ref }}
-        run: |
-          set -euo pipefail
-          run_json="$(gh api "repos/hur26/ci-k232/actions/runs/$RUN_ID")"
-          [[ "$(jq -r '.path' <<< "$run_json")" == ".github/workflows/ci.yml" ]] || exit 1
-          [[ "$(jq -r '.event' <<< "$run_json")" == "workflow_dispatch" ]] || exit 1
-          mkdir -p bundle/report bundle/build
-          gh run download "$RUN_ID" --repo hur26/ci-k232 --name "ci-report-$REQUEST_ID" --dir bundle/report
-          gh run download "$RUN_ID" --repo hur26/ci-k232 --name "ci-build-$REQUEST_ID-linux" --dir bundle/build
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          report_dir = Path("bundle/report")
-          build_dir = Path("bundle/build")
-          plan = json.loads((report_dir / "ci-plan.json").read_text(encoding="utf-8"))
-          verification = json.loads((report_dir / "verification-summary.json").read_text(encoding="utf-8"))
-          build = json.loads((report_dir / "build-summary.json").read_text(encoding="utf-8"))
-          ci_run = json.loads((report_dir / "ci-run.json").read_text(encoding="utf-8"))
-          source_sha = os.environ["SOURCE_SHA"]
-          request_id = os.environ["REQUEST_ID"]
-          source_repository = os.environ["SOURCE_REPOSITORY"]
-          if plan.get("sourceSha") != source_sha or plan.get("sourceRepository") != source_repository or plan.get("requestId") != request_id:
-              raise SystemExit("CI plan is not bound to the requested source")
-          if ci_run.get("workflow") != "ci.yml" or ci_run.get("workflowRunId") != int(os.environ["RUN_ID"]):
-              raise SystemExit("ci-run.json is not bound to the selected workflow run")
-          if ci_run.get("sourceSha") != source_sha or ci_run.get("requestId") != request_id or ci_run.get("event") != "workflow_dispatch":
-              raise SystemExit("ci-run.json source or event binding failed")
-          if verification.get("status") != "passed" or build.get("status") != "passed":
-              raise SystemExit("The selected CI run did not pass verification and build checks")
-          for platform_result in verification.get("platformResults", []):
-              if platform_result.get("status") != "passed":
-                  raise SystemExit(f"CI platform failed: {platform_result.get('platform')}")
-              for result in platform_result.get("results", []):
-                  if result.get("status") == "failed" or (result.get("status") == "passed" and result.get("exitCode") != 0):
-                      raise SystemExit("CI test summary contains a failed or non-zero result")
-
-          requested_components = [item for item in os.environ["COMPONENTS"].split(",") if item]
-          available_components = set(build.get("components", []))
-          missing_components = sorted(set(requested_components) - available_components)
-          if missing_components:
-              raise SystemExit("Requested components are absent from the CI build: " + ", ".join(missing_components))
-
-          expected_prefixes = {"server": "server/", "web": "web/", "android": "android/"}
-          entries = [entry for entry in build.get("files", []) if entry.get("platform") == "linux"]
-          for component in requested_components:
-              prefix = expected_prefixes[component]
-              if not any(str(entry.get("path", "")).startswith(prefix) for entry in entries):
-                  raise SystemExit(f"CI build summary has no files for component {component}")
-          for entry in entries:
-              relative = Path(str(entry.get("path", "")))
-              if relative.is_absolute() or ".." in relative.parts:
-                  raise SystemExit("CI build summary contains an unsafe path")
-              path = build_dir / relative
-              if not path.is_file():
-                  raise SystemExit(f"CI build artifact is missing {relative.as_posix()}")
-              digest = hashlib.sha256(path.read_bytes()).hexdigest()
-              if digest != entry.get("sha256"):
-                  raise SystemExit(f"CI build artifact hash mismatch for {relative.as_posix()}")
-          if os.environ["ENVIRONMENT"] == "staging" and "android" in requested_components:
-              raise SystemExit("Android staging deployment is not supported")
-          PY
-          tar -czf validated-bundle.tar.gz bundle
-
-      - name: Upload validated deployment bundle
-        uses: actions/upload-artifact@v4
+      - name: Check allowed branch tip
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          name: validated-deployment-${{ inputs.request_id }}
-          path: validated-bundle.tar.gz
-          if-no-files-found: error
-          retention-days: 14
+          repository: hur26/ShuangYu-
+          ref: refs/heads/${{ inputs.source_branch }}
+          ssh-key: ${{ secrets.SHUANGYU_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: scripts
+          path: source
+          show-progress: false
 
-  staging:
+      - name: Check report, planned suites, components and artifact digest
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$(git -C source rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          gh run download "$CI_RUN" -R "$GITHUB_REPOSITORY" -n "ci-report-$REQUEST_ID" -D report
+          gh run download "$CI_RUN" -R "$GITHUB_REPOSITORY" -n "ci-build-$REQUEST_ID-linux" -D sealed
+          unset GH_TOKEN
+          platform=$(jq -r .platform report/ci-plan.json)
+          [[ "$platform" =~ ^(linux|both)$ ]]
+          flags=()
+          if [[ "$TARGET" == production ]]; then flags+=(--production); fi
+          python3 source/scripts/ci-report.py --report report --sha "$SOURCE_SHA" --shell "$GITHUB_SHA" \
+            --run "$CI_RUN" --request "$REQUEST_ID" --components "$COMPONENTS" --platform "$platform" \
+            --bundle sealed/build.cms "${flags[@]}" >/dev/null 2>&1
+          echo "digest=$(sha256sum sealed/build.cms | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "platform=$platform" >> "$GITHUB_OUTPUT"
+
+  deploy:
     needs: validate
-    if: needs.validate.outputs.environment == 'staging'
-    environment: staging
-    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - name: Download validated deployment bundle
-        uses: actions/download-artifact@v4
+      - name: Recheck approved branch tip after environment approval
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          name: validated-deployment-${{ needs.validate.outputs.request_id }}
-          path: validated
+          repository: hur26/ShuangYu-
+          ref: refs/heads/${{ inputs.source_branch }}
+          ssh-key: ${{ secrets.SHUANGYU_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            scripts
+            deploy
+          path: source
+          show-progress: false
 
-      - name: Extract and validate staging bundle
+      - name: Fetch the verified CI bundle
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.validate.outputs.digest }}
         run: |
           set -euo pipefail
-          tar -xzf validated/validated-bundle.tar.gz
-          test -f bundle/report/ci-plan.json
-          test -f bundle/report/build-summary.json
-          echo "Staging dry-run validation passed for ${{ needs.validate.outputs.source_sha }}"
+          [[ "$(git -C source rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN" --jq .conclusion)" == success ]]
+          gh run download "$CI_RUN" -R "$GITHUB_REPOSITORY" -n "ci-report-$REQUEST_ID" -D report
+          gh run download "$CI_RUN" -R "$GITHUB_REPOSITORY" -n "ci-build-$REQUEST_ID-linux" -D sealed
+          [[ "$(sha256sum sealed/build.cms | cut -d' ' -f1)" == "$DIGEST" ]]
 
-      - name: Deploy staging artifact
-        if: needs.validate.outputs.dry_run != 'true'
+      - name: Open sealed build
+        shell: bash
+        env:
+          KEY: ${{ secrets.CI_ARTIFACT_KEY }}
+          CERT: ${{ vars.CI_ARTIFACT_CERT }}
+        run: |
+          set -euo pipefail
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/artifact.key"' EXIT
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/artifact.key"
+          printf '%s\n' "$CERT" > "$RUNNER_TEMP/artifact.pem"
+          openssl cms -decrypt -binary -inform DER -in sealed/build.cms -inkey "$RUNNER_TEMP/artifact.key" \
+            -recip "$RUNNER_TEMP/artifact.pem" -out build.tar.gz
+
+      - name: Validate inner binding and rehearse deployment
+        shell: bash
+        env:
+          PLATFORM: ${{ needs.validate.outputs.platform }}
+        run: |
+          set -euo pipefail
+          python3 source/scripts/ci-report.py --report report --sha "$SOURCE_SHA" --shell "$GITHUB_SHA" \
+            --run "$CI_RUN" --request "$REQUEST_ID" --components "$COMPONENTS" --platform "$PLATFORM" \
+            --bundle sealed/build.cms --extract build.tar.gz >/dev/null 2>&1
+          mkdir -p bundle/build/deploy
+          cp source/deploy/{deploy-artifact.sh,docker-compose-host.yml} bundle/build/deploy/
+          ARTIFACT_DIR="$PWD/bundle" DRY_RUN=true bash bundle/build/deploy/deploy-artifact.sh >/dev/null 2>&1
+
+      - name: Set up Android release tools
+        if: ${{ !inputs.dry_run && contains(inputs.components, 'android') }}
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: build-tools;36.0.0
+          log-accepted-android-sdk-licenses: false
+
+      - name: Sign and verify approved release
+        if: ${{ !inputs.dry_run && contains(inputs.components, 'android') }}
+        shell: bash
+        env:
+          KEYSTORE: ${{ secrets.SHUANGYU_ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASS: ${{ secrets.SHUANGYU_ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SHUANGYU_ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.SHUANGYU_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET" == production && -n "$KEYSTORE" && -n "$STORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
+          printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+          cd bundle/build/android
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          signed=shuangyu-android-release.apk
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASS --key-pass env:KEY_PASS --out "$signed" shuangyu-android-release-unsigned.apk
+          "$tools/apksigner" verify "$signed"
+          package=$("$tools/aapt" dump badging "$signed" | sed -n '1p')
+          [[ "$package" == *"versionCode='$(jq -r .latestVersionCode update.json)'"* ]]
+          [[ "$package" == *"versionName='$(jq -r .latestVersionName update.json)'"* ]]
+          jq --arg sha "$(sha256sum "$signed" | cut -d' ' -f1)" '.sha256=$sha' update.json > update.tmp
+          mv update.tmp update.json
+          rm shuangyu-android-release-unsigned.apk
+
+      - name: Deploy selected components and check health
+        if: ${{ !inputs.dry_run }}
+        shell: bash
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
-          COMPONENTS: ${{ needs.validate.outputs.components }}
-        shell: bash
+          DIST_DIR: ${{ secrets.DEPLOY_DIST_DIR }}
+          SITE_URL: ${{ secrets.DEPLOY_SITE_URL }}
         run: |
           set -euo pipefail
-          test -n "$DEPLOY_HOST" -a -n "$DEPLOY_USER" -a -n "$DEPLOY_PATH" -a -n "$DEPLOY_SSH_KEY" -a -n "$DEPLOY_KNOWN_HOSTS"
-          install -d -m 700 "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
-          tar -czf deployment-bundle.tar.gz -C bundle build
-          remote_root="$DEPLOY_PATH/deployment-bundle-$SOURCE_SHA"
-          scp -i "$HOME/.ssh/id_ed25519" deployment-bundle.tar.gz "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/deployment-bundle-$SOURCE_SHA.tar.gz"
-          ssh -i "$HOME/.ssh/id_ed25519" "$DEPLOY_USER@$DEPLOY_HOST" "set -e; rm -rf '$remote_root'; mkdir -p '$remote_root'; tar -xzf '$DEPLOY_PATH/deployment-bundle-$SOURCE_SHA.tar.gz' -C '$remote_root'; SOURCE_SHA='$SOURCE_SHA' ARTIFACT_DIR='$remote_root/build' COMPONENTS='$COMPONENTS' DEPLOY_ROOT='$DEPLOY_PATH' SHUANGYU_ENV_FILE='$DEPLOY_PATH/deploy/.env' DRY_RUN=false bash '$remote_root/build/deploy/deploy-artifact.sh'"
+          [[ "$DEPLOY_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$DEPLOY_USER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]
+          [[ "$DEPLOY_PATH" =~ ^/[a-zA-Z0-9_./-]+$ && "$DIST_DIR" =~ ^/[a-zA-Z0-9_./-]+$ ]]
+          [[ "$SITE_URL" =~ ^https?://[a-zA-Z0-9.:-]+$ && -n "$DEPLOY_KNOWN_HOSTS" && -n "$DEPLOY_SSH_KEY" ]]
+          umask 077
+          trap 'rm -f "$RUNNER_TEMP/deploy.key"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$RUNNER_TEMP/deploy.key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/hosts"
+          options=(-i "$RUNNER_TEMP/deploy.key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$RUNNER_TEMP/hosts")
+          remote="$DEPLOY_USER@$DEPLOY_HOST"
+          root="$DEPLOY_PATH/release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          IFS=',' read -ra parts <<< "$COMPONENTS"
+          paths=(build/deploy)
+          for item in "${parts[@]}"; do paths+=("build/$item"); done
+          tar -czf deploy.tar.gz -C bundle "${paths[@]}"
+          scp "${options[@]}" deploy.tar.gz "$remote:$root.tar.gz" >/dev/null 2>&1
+          ssh "${options[@]}" "$remote" "set -eu
+            mkdir '$root'
+            tar -xzf '$root.tar.gz' -C '$root'
+            SOURCE_SHA='$SOURCE_SHA' ARTIFACT_DIR='$root' COMPONENTS='$COMPONENTS' DEPLOY_ROOT='$DEPLOY_PATH' \
+            DIST_DIR='$DIST_DIR' SITE_URL='$SITE_URL' SHUANGYU_ENV_FILE='$DEPLOY_PATH/deploy/.env' DRY_RUN=false \
+            bash '$root/build/deploy/deploy-artifact.sh'" >/dev/null 2>&1
 
-  production:
-    needs: validate
-    if: needs.validate.outputs.environment == 'production'
-    environment: production
-    runs-on: ubuntu-latest
+  summary:
+    if: always()
+    needs: [validate, deploy]
+    runs-on: ubuntu-24.04
+    permissions: {}
     steps:
-      - name: Download validated deployment bundle
-        uses: actions/download-artifact@v4
+      - name: Record deployment outcome
+        shell: bash
+        env:
+          VALIDATION: ${{ needs.validate.result }}
+          RESULT: ${{ needs.deploy.result }}
+          DIGEST: ${{ needs.validate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ "$VALIDATION" != success ]]; then
+            jq -n --arg validation "$VALIDATION" '{validation:$validation,status:"blocked"}' > deployment-summary.json
+          else
+            health=skipped
+            if [[ "$DRY_RUN" == false && "$RESULT" == success ]]; then health=passed; fi
+            jq -n --arg sha "$SOURCE_SHA" --arg request "$REQUEST_ID" --arg env "$TARGET" --arg ci "$CI_RUN" \
+              --arg result "$RESULT" --argjson dry "$DRY_RUN" --arg version "$RELEASE_TAG" --arg digest "$DIGEST" \
+              --arg health "$health" --arg components "$COMPONENTS" --arg id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+              '{sourceSha:$sha,requestId:$request,environment:$env,ciRunId:$ci,release:$version,artifactSha256:$digest,
+                status:$result,dryRun:$dry,health:$health,components:($components|split(",")),
+                rollback:(if $dry then null else ("release-" + $id + "/rollback") end)}' > deployment-summary.json
+          fi
+          cat deployment-summary.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: validated-deployment-${{ needs.validate.outputs.request_id }}
-          path: validated
-
-      - name: Extract validated production bundle
-        shell: bash
-        run: |
-          set -euo pipefail
-          tar -xzf validated/validated-bundle.tar.gz
-          test -f bundle/report/ci-plan.json
-          test -f bundle/build/deploy/deploy-artifact.sh
-
-      - name: Prepare Android signing inputs
-        if: contains(needs.validate.outputs.components, 'android') && needs.validate.outputs.dry_run != 'true'
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.SHUANGYU_ANDROID_KEYSTORE_BASE64 }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$ANDROID_KEYSTORE_BASE64"
-          mkdir -p signing
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > signing/shuangyu-release.jks
-
-      - name: Set up Android SDK for release signing
-        if: contains(needs.validate.outputs.components, 'android') && needs.validate.outputs.dry_run != 'true'
-        uses: android-actions/setup-android@v3
-
-      - name: Sign Android release artifact
-        if: contains(needs.validate.outputs.components, 'android') && needs.validate.outputs.dry_run != 'true'
-        env:
-          ANDROID_STORE_PASSWORD: ${{ secrets.SHUANGYU_ANDROID_STORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.SHUANGYU_ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.SHUANGYU_ANDROID_KEY_PASSWORD }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$ANDROID_STORE_PASSWORD" -a -n "$ANDROID_KEY_ALIAS" -a -n "$ANDROID_KEY_PASSWORD"
-          unsigned="bundle/build/android/shuangyu-android-release-unsigned.apk"
-          signed="bundle/build/android/shuangyu-android-release.apk"
-          test -f "$unsigned"
-          signer="$(find "${ANDROID_HOME:-/opt/android-sdk}"/build-tools -type f -name apksigner | sort | tail -n 1)"
-          test -n "$signer"
-          "$signer" sign --ks signing/shuangyu-release.jks --ks-key-alias "$ANDROID_KEY_ALIAS" --ks-pass "pass:$ANDROID_STORE_PASSWORD" --key-pass "pass:$ANDROID_KEY_PASSWORD" --out "$signed" "$unsigned"
-          "$signer" verify --verbose "$signed"
-          rm -f "$unsigned"
-          sha256="$(sha256sum "$signed" | awk '{print $1}')"
-          jq --arg sha "$sha256" '.sha256 = $sha' bundle/build/android/update.json > bundle/build/android/update.json.tmp
-          mv bundle/build/android/update.json.tmp bundle/build/android/update.json
-
-      - name: Write deployment summary
-        shell: bash
-        env:
-          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
-          REQUEST_ID: ${{ needs.validate.outputs.request_id }}
-          ENVIRONMENT: ${{ needs.validate.outputs.environment }}
-          COMPONENTS: ${{ needs.validate.outputs.components }}
-          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
-          DRY_RUN: ${{ needs.validate.outputs.dry_run }}
-        run: |
-          set -euo pipefail
-          python - <<'PY'
-          import hashlib
-          import json
-          import os
-          from pathlib import Path
-
-          root = Path("bundle/build")
-          files = []
-          for path in sorted(root.rglob("*")):
-              if path.is_file():
-                  files.append({"path": path.relative_to(root).as_posix(), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size})
-          summary = {
-              "schemaVersion": 1,
-              "sourceSha": os.environ["SOURCE_SHA"],
-              "requestId": os.environ["REQUEST_ID"],
-              "environment": os.environ["ENVIRONMENT"],
-              "components": os.environ["COMPONENTS"].split(","),
-              "releaseTag": os.environ["RELEASE_TAG"],
-              "dryRun": os.environ["DRY_RUN"] == "true",
-              "files": files,
-          }
-          Path("bundle/deployment-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          PY
-
-      - name: Deploy approved production artifact
-        if: needs.validate.outputs.dry_run != 'true'
-        env:
-          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
-          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
-          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
-          COMPONENTS: ${{ needs.validate.outputs.components }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "$DEPLOY_HOST" -a -n "$DEPLOY_USER" -a -n "$DEPLOY_PATH" -a -n "$DEPLOY_SSH_KEY" -a -n "$DEPLOY_KNOWN_HOSTS"
-          install -d -m 700 "$HOME/.ssh"
-          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
-          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
-          tar -czf deployment-bundle.tar.gz -C bundle build
-          remote_root="$DEPLOY_PATH/deployment-bundle-$SOURCE_SHA"
-          scp -i "$HOME/.ssh/id_ed25519" deployment-bundle.tar.gz "$DEPLOY_USER@$DEPLOY_HOST:$DEPLOY_PATH/deployment-bundle-$SOURCE_SHA.tar.gz"
-          ssh -i "$HOME/.ssh/id_ed25519" "$DEPLOY_USER@$DEPLOY_HOST" "set -e; rm -rf '$remote_root'; mkdir -p '$remote_root'; tar -xzf '$DEPLOY_PATH/deployment-bundle-$SOURCE_SHA.tar.gz' -C '$remote_root'; SOURCE_SHA='$SOURCE_SHA' ARTIFACT_DIR='$remote_root/build' COMPONENTS='$COMPONENTS' DEPLOY_ROOT='$DEPLOY_PATH' SHUANGYU_ENV_FILE='$DEPLOY_PATH/deploy/.env' DRY_RUN=false bash '$remote_root/build/deploy/deploy-artifact.sh'"
-
-      - name: Upload deployment summary
-        uses: actions/upload-artifact@v4
-        with:
-          name: deployment-summary-${{ needs.validate.outputs.request_id }}
-          path: bundle/deployment-summary.json
+          name: deployment-summary-${{ github.run_id }}-${{ github.run_attempt }}
+          path: deployment-summary.json
           if-no-files-found: error
           retention-days: 30

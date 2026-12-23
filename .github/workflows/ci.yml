@@ -54,449 +54,227 @@ concurrency:
   group: ci-${{ inputs.ref }}-${{ inputs.mode }}-${{ inputs.tag }}
   cancel-in-progress: false
 
+env:
+  SOURCE_SHA: ${{ inputs.ref }}
+  REQUEST_ID: ${{ inputs.request_id }}
+  MODE: ${{ inputs.mode }}
+  PLATFORM: ${{ inputs.platform }}
+  SUITES: ${{ inputs.suites }}
+  TEST_GROUPS: ${{ inputs.groups }}
+  BASE: ${{ inputs.base }}
+  TAG: ${{ inputs.tag }}
+
 jobs:
   prepare:
-    runs-on: ubuntu-latest
-    permissions: {}
+    runs-on: ubuntu-24.04
     outputs:
-      source_repository: ${{ steps.context.outputs.source_repository }}
-      source_sha: ${{ steps.context.outputs.source_sha }}
-      mode: ${{ steps.context.outputs.mode }}
-      suites: ${{ steps.context.outputs.suites }}
-      groups: ${{ steps.context.outputs.groups }}
-      base: ${{ steps.context.outputs.base }}
-      platform: ${{ steps.context.outputs.platform }}
-      tag: ${{ steps.context.outputs.tag }}
-      request_id: ${{ steps.context.outputs.request_id }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - name: Validate CI request
-        id: context
+      - name: Validate request and select runners
+        id: plan
         shell: bash
         env:
-          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
-          SOURCE_SHA: ${{ inputs.ref }}
-          MODE: ${{ inputs.mode }}
-          SUITES: ${{ inputs.suites }}
-          GROUPS: ${{ inputs.groups }}
-          BASE: ${{ inputs.base }}
-          PLATFORM: ${{ inputs.platform }}
-          TAG: ${{ inputs.tag }}
-          REQUEST_ID: ${{ inputs.request_id }}
+          REPOSITORY: ${{ inputs.source_repository }}
         run: |
           set -euo pipefail
-          [[ "$SOURCE_REPOSITORY" == "hur26/ShuangYu-" ]] || { echo 'Unexpected source repository'; exit 1; }
-          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo 'ref must be a full 40-character SHA'; exit 1; }
-          [[ "$MODE" =~ ^(Focused|Affected|Product|Specialist|Full)$ ]] || { echo 'Unsupported mode'; exit 1; }
-          [[ "$PLATFORM" =~ ^(windows|linux|both)$ ]] || { echo 'Unsupported platform'; exit 1; }
-          [[ "$REQUEST_ID" =~ ^[0-9a-fA-F-]{16,64}$ ]] || { echo 'Invalid request_id'; exit 1; }
-          [[ "$TAG" != *$'\n'* && "$TAG" != *$'\r'* ]] || { echo 'tag contains a line break'; exit 1; }
-          {
-            echo "source_repository=$SOURCE_REPOSITORY"
-            echo "source_sha=$SOURCE_SHA"
-            echo "mode=$MODE"
-            echo "suites=$SUITES"
-            echo "groups=$GROUPS"
-            echo "base=$BASE"
-            echo "platform=$PLATFORM"
-            echo "tag=$TAG"
-            echo "request_id=$REQUEST_ID"
-          } >> "$GITHUB_OUTPUT"
-
-  linux:
-    needs: prepare
-    if: needs.prepare.outputs.platform == 'linux' || needs.prepare.outputs.platform == 'both'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    permissions:
-      actions: write
-    steps:
-      - name: Checkout exact private commit
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.source_repository }}
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          ssh-key: ${{ secrets.SHUANGYU_SOURCE_DEPLOY_KEY }}
-          path: source
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify exact checkout and remove SSH credentials
-        shell: bash
-        env:
-          EXPECTED_SHA: ${{ needs.prepare.outputs.source_sha }}
-          BASE: ${{ needs.prepare.outputs.base }}
-        run: |
-          set -euo pipefail
-          actual_sha="$(git -C source rev-parse HEAD)"
-          [[ "$actual_sha" == "$EXPECTED_SHA" ]] || { echo "checkout SHA mismatch: $actual_sha"; exit 1; }
-          if git -C source config --local --get-regexp 'http\..*\.extraheader' >/dev/null 2>&1; then
-            echo 'checkout credentials were persisted'
-            exit 1
+          [[ "$GITHUB_REF" == refs/heads/main && "$REPOSITORY" == hur26/ShuangYu- ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$REQUEST_ID" =~ ^[0-9a-f-]{16,64}$ ]]
+          [[ "$TAG" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,47}$ ]]
+          [[ "$MODE" =~ ^(Focused|Affected|Product|Full|Specialist)$ ]]
+          [[ -z "$SUITES" || "$SUITES" =~ ^[a-z]+(,[a-z]+)*$ ]]
+          [[ -z "$TEST_GROUPS" || "$TEST_GROUPS" =~ ^[a-z-]+(,[a-z-]+)*$ ]]
+          [[ -z "$BASE" || "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$MODE" == Affected || "$MODE" == Product ]]; then
+            [[ -n "$BASE" && "$BASE" != "$SOURCE_SHA" ]]
           fi
-          if [[ -n "$BASE" ]]; then git -C source cat-file -e "$BASE^{commit}"; fi
-          if [[ -n "${SSH_AGENT_PID:-}" ]]; then kill "$SSH_AGENT_PID" >/dev/null 2>&1 || true; fi
-
-      - name: Resolve Linux validation plan
-        id: plan
-        working-directory: source
-        env:
-          SOURCE_REPOSITORY: ${{ needs.prepare.outputs.source_repository }}
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
-          MODE: ${{ needs.prepare.outputs.mode }}
-          SUITES: ${{ needs.prepare.outputs.suites }}
-          GROUPS: ${{ needs.prepare.outputs.groups }}
-          BASE: ${{ needs.prepare.outputs.base }}
-          PLATFORM: ${{ needs.prepare.outputs.platform }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p ci-output
-          args=(--source-repository "$SOURCE_REPOSITORY" --source-sha "$SOURCE_SHA" --request-id "$REQUEST_ID" --mode "$MODE" --platform "$PLATFORM" --execution-platform linux --tag "$TAG" --output-dir ci-output --plan-only)
-          [[ -n "$SUITES" ]] && args+=(--suite "$SUITES")
-          [[ -n "$GROUPS" ]] && args+=(--group "$GROUPS")
-          [[ -n "$BASE" ]] && args+=(--base "$BASE")
-          python scripts/verify.py "${args[@]}"
-          echo "suites=$(jq -r '.suites | join(\",\")' ci-output/ci-plan.json)" >> "$GITHUB_OUTPUT"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Set up Android SDK
-        if: contains(steps.plan.outputs.suites, 'android')
-        uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools platforms;android-36 build-tools;36.0.0
-
-      - name: Install dependencies
-        working-directory: source
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm ci
-          npm ci --prefix shuangyu-ui
-          npm ci --prefix shuangyu-electron
-
-      - name: Run Linux verification
-        working-directory: source
-        env:
-          SOURCE_REPOSITORY: ${{ needs.prepare.outputs.source_repository }}
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
-          MODE: ${{ needs.prepare.outputs.mode }}
-          SUITES: ${{ needs.prepare.outputs.suites }}
-          GROUPS: ${{ needs.prepare.outputs.groups }}
-          BASE: ${{ needs.prepare.outputs.base }}
-          PLATFORM: ${{ needs.prepare.outputs.platform }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          args=(--source-repository "$SOURCE_REPOSITORY" --source-sha "$SOURCE_SHA" --request-id "$REQUEST_ID" --mode "$MODE" --platform "$PLATFORM" --execution-platform linux --tag "$TAG" --output-dir ci-output)
-          [[ -n "$SUITES" ]] && args+=(--suite "$SUITES")
-          [[ -n "$GROUPS" ]] && args+=(--group "$GROUPS")
-          [[ -n "$BASE" ]] && args+=(--base "$BASE")
-          python scripts/verify.py "${args[@]}"
-
-      - name: Build immutable server image
-        if: contains(steps.plan.outputs.suites, 'server')
-        working-directory: source
-        env:
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker build -t "shuangyu-server:$SOURCE_SHA" -f shuangyu-server/Dockerfile shuangyu-server
-          docker save "shuangyu-server:$SOURCE_SHA" -o ci-output/shuangyu-server-image.tar
-
-      - name: Package Linux reports and artifacts
-        working-directory: source
-        env:
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          SOURCE_REPOSITORY: ${{ needs.prepare.outputs.source_repository }}
-          REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python scripts/package-ci-artifacts.py --source-sha "$SOURCE_SHA" --source-repository "$SOURCE_REPOSITORY" --request-id "$REQUEST_ID" --role linux --input-dir ci-output --output-dir ci-package
-
-      - name: Upload Linux report
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-report-${{ needs.prepare.outputs.request_id }}-linux
-          path: source/ci-package/report
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Linux build
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-build-${{ needs.prepare.outputs.request_id }}-linux
-          path: source/ci-package/build
-          if-no-files-found: ignore
-          retention-days: 14
-
-  windows:
-    needs: prepare
-    if: needs.prepare.outputs.platform == 'windows' || needs.prepare.outputs.platform == 'both'
-    runs-on: windows-latest
-    timeout-minutes: 90
-    permissions:
-      actions: write
-    steps:
-      - name: Checkout exact private commit
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ needs.prepare.outputs.source_repository }}
-          ref: ${{ needs.prepare.outputs.source_sha }}
-          ssh-key: ${{ secrets.SHUANGYU_SOURCE_DEPLOY_KEY }}
-          path: source
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify exact checkout and remove SSH credentials
-        shell: pwsh
-        env:
-          EXPECTED_SHA: ${{ needs.prepare.outputs.source_sha }}
-          BASE: ${{ needs.prepare.outputs.base }}
-        run: |
-          $actualSha = (git -C source rev-parse HEAD).Trim()
-          if ($actualSha -ne $env:EXPECTED_SHA) { throw "checkout SHA mismatch: $actualSha" }
-          $credentialConfig = git -C source config --local --get-regexp 'http\..*\.extraheader' 2>$null
-          if ($LASTEXITCODE -eq 0 -and $credentialConfig) { throw 'checkout credentials were persisted' }
-          if ($env:BASE) { git -C source cat-file -e "$env:BASE^{commit}" }
-          git config --global --unset-all core.sshCommand 2>$null
-          if ($LASTEXITCODE -ne 0) { $global:LASTEXITCODE = 0 }
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install dependencies
-        working-directory: source
-        shell: pwsh
-        run: |
-          npm ci
-          npm ci --prefix shuangyu-ui
-          npm ci --prefix shuangyu-electron
-
-      - name: Resolve Windows validation plan
-        id: plan
-        working-directory: source
-        env:
-          SOURCE_REPOSITORY: ${{ needs.prepare.outputs.source_repository }}
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
-          MODE: ${{ needs.prepare.outputs.mode }}
-          SUITES: ${{ needs.prepare.outputs.suites }}
-          GROUPS: ${{ needs.prepare.outputs.groups }}
-          BASE: ${{ needs.prepare.outputs.base }}
-          PLATFORM: ${{ needs.prepare.outputs.platform }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path ci-output -Force | Out-Null
-          $args = @('--source-repository', $env:SOURCE_REPOSITORY, '--source-sha', $env:SOURCE_SHA, '--request-id', $env:REQUEST_ID, '--mode', $env:MODE, '--platform', $env:PLATFORM, '--execution-platform', 'windows', '--tag', $env:TAG, '--output-dir', 'ci-output', '--plan-only')
-          if ($env:SUITES) { $args += @('--suite', $env:SUITES) }
-          if ($env:GROUPS) { $args += @('--group', $env:GROUPS) }
-          if ($env:BASE) { $args += @('--base', $env:BASE) }
-          py -3 scripts/verify.py @args
-          $suites = (Get-Content ci-output/ci-plan.json -Raw | ConvertFrom-Json).suites -join ','
-          "suites=$suites" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Run Windows verification
-        working-directory: source
-        env:
-          SOURCE_REPOSITORY: ${{ needs.prepare.outputs.source_repository }}
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
-          MODE: ${{ needs.prepare.outputs.mode }}
-          SUITES: ${{ needs.prepare.outputs.suites }}
-          GROUPS: ${{ needs.prepare.outputs.groups }}
-          BASE: ${{ needs.prepare.outputs.base }}
-          PLATFORM: ${{ needs.prepare.outputs.platform }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        shell: pwsh
-        run: |
-          $args = @('--source-repository', $env:SOURCE_REPOSITORY, '--source-sha', $env:SOURCE_SHA, '--request-id', $env:REQUEST_ID, '--mode', $env:MODE, '--platform', $env:PLATFORM, '--execution-platform', 'windows', '--tag', $env:TAG, '--output-dir', 'ci-output')
-          if ($env:SUITES) { $args += @('--suite', $env:SUITES) }
-          if ($env:GROUPS) { $args += @('--group', $env:GROUPS) }
-          if ($env:BASE) { $args += @('--base', $env:BASE) }
-          py -3 scripts/verify.py @args
-
-      - name: Package Windows reports and artifacts
-        working-directory: source
-        env:
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          SOURCE_REPOSITORY: ${{ needs.prepare.outputs.source_repository }}
-          REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
-        shell: pwsh
-        run: py -3 scripts/package-ci-artifacts.py --source-sha $env:SOURCE_SHA --source-repository $env:SOURCE_REPOSITORY --request-id $env:REQUEST_ID --role windows --input-dir ci-output --output-dir ci-package
-
-      - name: Upload Windows report
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-report-${{ needs.prepare.outputs.request_id }}-windows
-          path: source/ci-package/report
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Windows build
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-build-${{ needs.prepare.outputs.request_id }}-windows
-          path: source/ci-package/build
-          if-no-files-found: ignore
-          retention-days: 14
-
-  report:
-    if: always()
-    needs: [prepare, linux, windows]
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-    steps:
-      - name: Check matrix result
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "${{ needs.prepare.result }}" == "success" ]] || exit 1
-          case "${{ needs.prepare.outputs.platform }}" in
-            linux) [[ "${{ needs.linux.result }}" == "success" ]] || exit 1 ;;
-            windows) [[ "${{ needs.windows.result }}" == "success" ]] || exit 1 ;;
-            both)
-              [[ "${{ needs.linux.result }}" == "success" ]] || exit 1
-              [[ "${{ needs.windows.result }}" == "success" ]] || exit 1
-              ;;
+          case "$PLATFORM" in
+            linux) matrix='["linux"]' ;;
+            windows) matrix='["windows"]' ;;
+            both) matrix='["linux","windows"]' ;;
             *) exit 1 ;;
           esac
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
-      - name: Download Linux report
-        if: needs.prepare.outputs.platform == 'linux' || needs.prepare.outputs.platform == 'both'
-        uses: actions/download-artifact@v4
-        with:
-          name: ci-report-${{ needs.prepare.outputs.request_id }}-linux
-          path: reports/linux
-
-      - name: Download Windows report
-        if: needs.prepare.outputs.platform == 'windows' || needs.prepare.outputs.platform == 'both'
-        uses: actions/download-artifact@v4
-        with:
-          name: ci-report-${{ needs.prepare.outputs.request_id }}-windows
-          path: reports/windows
-
-      - name: Build unified CI report
+  verify:
+    name: ${{ matrix.host }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.host == 'linux' && 'ubuntu-24.04' || 'windows-2022' }}
+    timeout-minutes: 90
+    defaults:
+      run:
         shell: bash
-        env:
-          REQUESTED_PLATFORM: ${{ needs.prepare.outputs.platform }}
-          REQUEST_ID: ${{ needs.prepare.outputs.request_id }}
-          SOURCE_REPOSITORY: ${{ needs.prepare.outputs.source_repository }}
-          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-          SHELL_SHA: ${{ github.sha }}
-          RUN_ID: ${{ github.run_id }}
-          EVENT_NAME: ${{ github.event_name }}
+        working-directory: source
+    env:
+      HOST_PLATFORM: ${{ matrix.host }}
+    steps:
+      - name: Checkout exact private commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: hur26/ShuangYu-
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SHUANGYU_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: source
+          fetch-depth: ${{ inputs.base == '' && 1 || '0' }}
+          show-progress: false
+
+      - name: Verify HEAD and clean checkout
         run: |
           set -euo pipefail
-          mkdir -p unified-report
-          python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          if git config --local --get-regexp '^(http\..*\.extraheader|core\.sshcommand)$' >/dev/null; then
+            exit 1
+          else
+            [[ "$?" == 1 ]]
+          fi
+          if [[ -n "$BASE" ]]; then git cat-file -e "$BASE^{commit}"; fi
 
-          requested = os.environ["REQUESTED_PLATFORM"]
-          platforms = ["linux", "windows"] if requested == "both" else [requested]
-          reports = {}
-          first_plan = None
-          for platform in platforms:
-              directory = Path("reports") / platform
-              plan = json.loads((directory / "ci-plan.json").read_text(encoding="utf-8"))
-              verification = json.loads((directory / "verification-summary.json").read_text(encoding="utf-8"))
-              build = json.loads((directory / "build-summary.json").read_text(encoding="utf-8"))
-              if first_plan is None:
-                  first_plan = plan
-              for key in ("sourceSha", "sourceRepository", "requestId", "mode", "platform", "tag", "base", "suites", "groups"):
-                  if plan.get(key) != first_plan.get(key):
-                      raise SystemExit(f"CI reports disagree on {key}")
-              if plan.get("sourceSha") != os.environ["SOURCE_SHA"]:
-                  raise SystemExit("CI report source SHA mismatch")
-              if plan.get("sourceRepository") != os.environ["SOURCE_REPOSITORY"]:
-                  raise SystemExit("CI report source repository mismatch")
-              if plan.get("requestId") != os.environ["REQUEST_ID"]:
-                  raise SystemExit("CI report request ID mismatch")
-              if plan.get("platform") != requested:
-                  raise SystemExit("CI report requested platform mismatch")
-              reports[platform] = {"verification": verification, "build": build}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
 
-          unified_verification = {
-              "schemaVersion": 2,
-              "sourceSha": first_plan["sourceSha"],
-              "sourceRepository": first_plan["sourceRepository"],
-              "requestId": first_plan["requestId"],
-              "mode": first_plan["mode"],
-              "platform": first_plan["platform"],
-              "tag": first_plan["tag"],
-              "base": first_plan.get("base"),
-              "status": "passed" if all(item["verification"].get("status") == "passed" for item in reports.values()) else "failed",
-              "platformResults": [{**reports[platform]["verification"], "platform": platform} for platform in platforms],
-          }
-          unified_build = {
-              "schemaVersion": 2,
-              "sourceSha": first_plan["sourceSha"],
-              "sourceRepository": first_plan["sourceRepository"],
-              "requestId": first_plan["requestId"],
-              "status": "passed" if all(item["build"].get("status") == "passed" for item in reports.values()) else "failed",
-              "components": sorted({component for item in reports.values() for component in item["build"].get("components", [])}),
-              "platformResults": [{**reports[platform]["build"], "platform": platform} for platform in platforms],
-              "files": [{"platform": platform, **entry} for platform in platforms for entry in reports[platform]["build"].get("files", [])],
-          }
-          ci_run = {
-              "schemaVersion": 1,
-              "workflow": "ci.yml",
-              "workflowRunId": int(os.environ["RUN_ID"]),
-              "shellWorkflowSha": os.environ["SHELL_SHA"],
-              "event": os.environ["EVENT_NAME"],
-              "sourceRepository": first_plan["sourceRepository"],
-              "sourceSha": first_plan["sourceSha"],
-              "requestId": first_plan["requestId"],
-          }
-          Path("unified-report/ci-plan.json").write_text(json.dumps(first_plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          Path("unified-report/verification-summary.json").write_text(json.dumps(unified_verification, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          Path("unified-report/build-summary.json").write_text(json.dumps(unified_build, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          Path("unified-report/ci-run.json").write_text(json.dumps(ci_run, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          if unified_verification["status"] != "passed" or unified_build["status"] != "passed":
-              raise SystemExit("The unified CI report contains a failed result")
+      - name: Resolve validation plan
+        id: plan
+        run: |
+          set -euo pipefail
+          args=(--source-sha "$SOURCE_SHA" --request-id "$REQUEST_ID" --mode "$MODE" --platform "$PLATFORM"
+                --execution-platform "$HOST_PLATFORM" --tag "$TAG")
+          if [[ -n "$SUITES" ]]; then args+=(--suite "$SUITES"); fi
+          if [[ -n "$TEST_GROUPS" ]]; then args+=(--group "$TEST_GROUPS"); fi
+          if [[ -n "$BASE" ]]; then args+=(--base "$BASE"); fi
+          python scripts/verify.py "${args[@]}" --plan-only > /dev/null 2>&1
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          plan = json.load(open("ci-output/ci-plan.json"))
+          for suite, hosts in plan["plannedPlatforms"].items():
+              if os.environ["HOST_PLATFORM"] in hosts:
+                  print(suite + "=true")
           PY
 
-      - name: Upload unified CI report
-        uses: actions/upload-artifact@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
-          name: ci-report-${{ needs.prepare.outputs.request_id }}
-          path: unified-report
+          node-version: '22.16.0'
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        if: steps.plan.outputs.server || steps.plan.outputs.android
+        with:
+          distribution: temurin
+          java-version: '17.0.15+6'
+
+      - name: Install Android SDK
+        if: steps.plan.outputs.android
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0
+          log-accepted-android-sdk-licenses: false
+
+      - name: Install dependencies for selected clients
+        if: steps.plan.outputs.web || steps.plan.outputs.electron
+        env:
+          DESKTOP: ${{ steps.plan.outputs.electron }}
+        run: |
+          set -euo pipefail
+          npm ci --prefix shuangyu-ui --no-audit --no-fund >/dev/null 2>&1
+          if [[ "$DESKTOP" == true ]]; then
+            npm ci --prefix shuangyu-electron --no-audit --no-fund >/dev/null 2>&1
+          fi
+
+      - name: Run planned verification
+        run: |
+          set -euo pipefail
+          python scripts/verify.py --execute-plan >/dev/null 2>&1 || {
+            python - <<'PY'
+          import json, pathlib
+          path = pathlib.Path("ci-output/verification-summary.json")
+          if path.exists():
+              for row in json.loads(path.read_text())["results"]:
+                  if row["status"] == "failed" and row["suite"] in {"governance","parity","web","electron","server","android","miniapp"}:
+                      print(row["suite"], "exit", int(row["exitCode"]))
+          PY
+            exit 1
+          }
+
+      - name: Build server image from the tested package
+        if: steps.plan.outputs.server
+        run: |
+          set -euo pipefail
+          docker build -t "shuangyu-server:$SOURCE_SHA" -f deploy/Dockerfile.server-prod . >/dev/null 2>&1
+          docker save "shuangyu-server:$SOURCE_SHA" -o ci-output/shuangyu-server-image.tar
+
+      - name: Package reports and seal binaries
+        env:
+          CI_ARTIFACT_CERT: ${{ vars.CI_ARTIFACT_CERT }}
+        run: |
+          set -euo pipefail
+          python scripts/package-ci-artifacts.py --source-sha "$SOURCE_SHA" --source-repository hur26/ShuangYu- \
+            --request-id "$REQUEST_ID" --role "$HOST_PLATFORM" --input-dir ci-output --output-dir ci-package >/dev/null 2>&1
+
+      - name: Upload sealed build
+        if: steps.plan.outputs.web || steps.plan.outputs.electron || steps.plan.outputs.android || steps.plan.outputs.server
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ci-build-${{ inputs.request_id }}-${{ matrix.host }}
+          path: source/ci-package/sealed/build.cms
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload platform results
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ci-report-${{ inputs.request_id }}-${{ matrix.host }}
+          path: |
+            source/ci-package/report/ci-plan.json
+            source/ci-package/report/verification-summary.json
+            source/ci-package/report/build-summary.json
+          if-no-files-found: error
+          retention-days: 1
+
+  report:
+    needs: [prepare, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    steps:
+      - name: Checkout report validator
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: hur26/ShuangYu-
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SHUANGYU_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: scripts
+          show-progress: false
+          path: source
+
+      - name: Verify platform results and assemble report
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX: ${{ needs.prepare.outputs.matrix }}
+        run: |
+          set -euo pipefail
+          [[ "$(git -C source rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          for host in $(jq -r '.[]' <<< "$MATRIX"); do
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "ci-report-$REQUEST_ID-$host" -D "reports/$host"
+          done
+          unset GH_TOKEN
+          python3 source/scripts/ci-report.py --collect reports --report unified --platform "$PLATFORM" \
+            --sha "$SOURCE_SHA" --request "$REQUEST_ID" --run "$GITHUB_RUN_ID" --shell "$GITHUB_SHA" >/dev/null 2>&1
+
+      - name: Upload unified CI report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ci-report-${{ inputs.request_id }}
+          path: |
+            unified/ci-plan.json
+            unified/ci-run.json
+            unified/summary.json
+            unified/build-summary.json
+            unified/verification-summary.json
+          retention-days: 7
+          if-no-files-found: error
