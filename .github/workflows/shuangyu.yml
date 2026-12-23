@@ -1,0 +1,287 @@
+name: ShuangYu public CI/CD shell
+
+on:
+  repository_dispatch:
+    types:
+      - shuangyu-pr-check
+      - shuangyu-master-release
+      - shuangyu-manual
+  workflow_dispatch:
+    inputs:
+      source_repository:
+        description: Private business repository
+        required: true
+        default: hur26/ShuangYu-
+      source_ref:
+        description: Source branch or tag
+        required: true
+        default: master
+      source_sha:
+        description: Exact source commit SHA
+        required: true
+      event_type:
+        description: Check or release event
+        required: true
+        type: choice
+        options:
+          - shuangyu-manual
+          - shuangyu-master-release
+        default: shuangyu-manual
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      source_repository: ${{ steps.context.outputs.source_repository }}
+      source_ref: ${{ steps.context.outputs.source_ref }}
+      source_sha: ${{ steps.context.outputs.source_sha }}
+      event_type: ${{ steps.context.outputs.event_type }}
+    steps:
+      - name: Resolve and validate source context
+        id: context
+        shell: bash
+        env:
+          EVENT_PAYLOAD: ${{ github.event_path }}
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_REPOSITORY: ${{ inputs.source_repository }}
+          MANUAL_REF: ${{ inputs.source_ref }}
+          MANUAL_SHA: ${{ inputs.source_sha }}
+          MANUAL_EVENT_TYPE: ${{ inputs.event_type }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "repository_dispatch" ]]; then
+            source_repository="$(jq -r '.client_payload.source_repository // empty' "$EVENT_PAYLOAD")"
+            source_ref="$(jq -r '.client_payload.source_ref // empty' "$EVENT_PAYLOAD")"
+            source_sha="$(jq -r '.client_payload.source_sha // empty' "$EVENT_PAYLOAD")"
+            event_type="$(jq -r '.action // empty' "$EVENT_PAYLOAD")"
+          else
+            source_repository="$MANUAL_REPOSITORY"
+            source_ref="$MANUAL_REF"
+            source_sha="$MANUAL_SHA"
+            event_type="$MANUAL_EVENT_TYPE"
+          fi
+
+          [[ "$source_repository" == "hur26/ShuangYu-" ]] || { echo "Unexpected source repository: $source_repository"; exit 1; }
+          [[ "$source_sha" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "source_sha must be a full 40-character commit SHA"; exit 1; }
+          [[ "$event_type" == "shuangyu-pr-check" || "$event_type" == "shuangyu-master-release" || "$event_type" == "shuangyu-manual" ]] || { echo "Unsupported event type: $event_type"; exit 1; }
+
+          {
+            echo "source_repository=$source_repository"
+            echo "source_ref=$source_ref"
+            echo "source_sha=$source_sha"
+            echo "event_type=$event_type"
+          } >> "$GITHUB_OUTPUT"
+
+  governance-and-server:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact business commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.prepare.outputs.source_repository }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          token: ${{ secrets.SHUANGYU_SOURCE_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: source/shuangyu-ui/package-lock.json
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+
+      - name: Install JavaScript dependencies
+        working-directory: source
+        run: |
+          npm ci
+          npm ci --prefix shuangyu-ui
+          npm ci --prefix shuangyu-electron
+
+      - name: Run governance and four-client parity checks
+        working-directory: source
+        run: |
+          npm run test:governance
+          npm run test:parity
+          node scripts/audit-client-parity.mjs
+          node --test shuangyu-miniapp/tests/*.test.js
+
+      - name: Build Web and Electron assets
+        working-directory: source/shuangyu-ui
+        run: |
+          npm run build
+          npm run build:electron-assets
+          node scripts/verify-electron-assets.mjs
+
+      - name: Run server tests
+        working-directory: source/shuangyu-server
+        run: mvn test -q
+
+      - name: Upload audit and Web artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: shuangyu-ubuntu-${{ needs.prepare.outputs.source_sha }}
+          path: |
+            source/docs/plans/2026-12-23-four-client-feature-matrix.md
+            source/shuangyu-ui/dist
+            source/shuangyu-electron/dist
+
+  electron:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout exact business commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.prepare.outputs.source_repository }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          token: ${{ secrets.SHUANGYU_SOURCE_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Electron dependencies
+        shell: pwsh
+        working-directory: source
+        run: |
+          npm ci --prefix shuangyu-ui
+          npm ci --prefix shuangyu-electron
+
+      - name: Build Electron installer
+        shell: pwsh
+        working-directory: source
+        run: |
+          npm run build:electron-assets --prefix shuangyu-ui
+          node shuangyu-ui/scripts/verify-electron-assets.mjs
+          npm run build --prefix shuangyu-electron
+
+      - name: Upload Electron installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: shuangyu-electron-${{ needs.prepare.outputs.source_sha }}
+          path: source/shuangyu-electron/release/*
+
+  android:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact business commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.prepare.outputs.source_repository }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          token: ${{ secrets.SHUANGYU_SOURCE_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+
+      - name: Test and build Android Release APK
+        working-directory: source/shuangyu-android
+        run: |
+          chmod +x gradlew
+          ./gradlew test assembleRelease
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: shuangyu-android-${{ needs.prepare.outputs.source_sha }}
+          path: source/shuangyu-android/app/build/outputs/apk/release/*.apk
+
+  report-status:
+    if: always()
+    needs:
+      - prepare
+      - governance-and-server
+      - electron
+      - android
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report combined result to the private repository
+        uses: actions/github-script@v7
+        env:
+          SOURCE_REPOSITORY: ${{ needs.prepare.outputs.source_repository }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          GOVERNANCE_RESULT: ${{ needs.governance-and-server.result }}
+          ELECTRON_RESULT: ${{ needs.electron.result }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+        with:
+          github-token: ${{ secrets.SHUANGYU_SOURCE_STATUS_TOKEN }}
+          script: |
+            const [owner, repo] = process.env.SOURCE_REPOSITORY.split('/')
+            const results = [
+              process.env.GOVERNANCE_RESULT,
+              process.env.ELECTRON_RESULT,
+              process.env.ANDROID_RESULT
+            ]
+            const state = results.every(result => result === 'success') ? 'success' : 'failure'
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha: process.env.SOURCE_SHA,
+              state,
+              context: 'ci/public-shell/four-client',
+              description: state === 'success' ? 'Four-client checks passed' : 'One or more four-client checks failed',
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            })
+
+  production-release:
+    if: needs.prepare.outputs.event_type == 'shuangyu-master-release'
+    needs:
+      - prepare
+      - governance-and-server
+      - electron
+      - android
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all build jobs to pass
+        shell: bash
+        run: |
+          test '${{ needs.governance-and-server.result }}' = success
+          test '${{ needs.electron.result }}' = success
+          test '${{ needs.android.result }}' = success
+
+      - name: Configure production SSH
+        shell: bash
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/id_ed25519" "$HOME/.ssh/known_hosts"
+
+      - name: Deploy the exact commit on the production host
+        shell: bash
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/id_ed25519" "$DEPLOY_USER@$DEPLOY_HOST" "cd '$DEPLOY_PATH' && git fetch origin master && git checkout --detach '$SOURCE_SHA' && bash deploy/deploy.sh all"
