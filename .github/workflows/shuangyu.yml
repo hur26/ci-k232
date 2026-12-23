@@ -224,7 +224,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-          cache: gradle
 
       - name: Test and build Android Release APK
         working-directory: source/shuangyu-android
