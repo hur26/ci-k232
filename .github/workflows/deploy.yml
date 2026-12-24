@@ -261,7 +261,7 @@ jobs:
             mkdir '$root'
             tar -xzf '$root.tar.gz' -C '$root'
             SOURCE_SHA='$SOURCE_SHA' ARTIFACT_DIR='$root' COMPONENTS='$COMPONENTS' DEPLOY_ROOT='$DEPLOY_PATH' \
-            DIST_DIR='$DIST_DIR' SITE_URL='$SITE_URL' SHUANGYU_ENV_FILE='$DEPLOY_PATH/deploy/.env' DRY_RUN=false \
+            DIST_DIR='$DIST_DIR' SITE_URL='$SITE_URL' SHUANGYU_ENV_FILE='$DEPLOY_PATH/.env' DRY_RUN=false \
             bash '$root/build/deploy/deploy-artifact.sh'" >/dev/null 2>&1
 
   summary:
