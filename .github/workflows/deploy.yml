@@ -207,15 +207,19 @@ jobs:
         shell: bash
         env:
           KEYSTORE: ${{ secrets.SHUANGYU_ANDROID_KEYSTORE_BASE64 }}
-          STORE_PASS: ${{ secrets.SHUANGYU_ANDROID_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.SHUANGYU_ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.SHUANGYU_ANDROID_KEY_PASSWORD }}
+          STORE_PASS_B64: ${{ secrets.SHUANGYU_ANDROID_STORE_PASSWORD_B64 }}
+          KEY_ALIAS_B64: ${{ secrets.SHUANGYU_ANDROID_KEY_ALIAS_B64 }}
+          KEY_PASS_B64: ${{ secrets.SHUANGYU_ANDROID_KEY_PASSWORD_B64 }}
         run: |
           set -euo pipefail
-          [[ "$TARGET" == production && -n "$KEYSTORE" && -n "$STORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]
+          [[ "$TARGET" == production && -n "$KEYSTORE" && -n "$STORE_PASS_B64" && -n "$KEY_ALIAS_B64" && -n "$KEY_PASS_B64" ]]
           umask 077
           trap 'rm -f "$RUNNER_TEMP/release.jks"' EXIT
           printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+          STORE_PASS="$(printf '%s' "$STORE_PASS_B64" | base64 -d)"
+          KEY_ALIAS="$(printf '%s' "$KEY_ALIAS_B64" | base64 -d)"
+          KEY_PASS="$(printf '%s' "$KEY_PASS_B64" | base64 -d)"
+          export STORE_PASS KEY_ALIAS KEY_PASS
           cd bundle/build/android
           tools="$ANDROID_HOME/build-tools/36.0.0"
           signed=shuangyu-android-release.apk
